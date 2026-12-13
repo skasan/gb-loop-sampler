@@ -1,0 +1,47 @@
+[package]
+name = "gb-loop-sampler"
+version = "2.1.10"
+edition = "2021"
+description = "Sampler rebuilt strictly on the decoded GarageBand 2.1.1 EasySampler spec: TRIM/LOOP/TUNE/SHAPE views, ADSR envelopes with the measured 2.1.1 conversion law (seconds = 10 * x^4, sustain = x^2), v1.5.0 loop processing (user-adjustable crossfade, 5 ms default), polyphonic note-off-gated voices"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "gb-loop-sampler-standalone"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[features]
+standalone = ["nih_plug/standalone"]
+
+[dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+# Pure-Rust multi-format audio decoding (WAV/MP3/FLAC/AIFF/OGG/M4A).
+# Replaces the WAV-only hound loader as of v2.1.0; no native libraries,
+# so the Windows cross-build is unaffected.
+symphonia = { version = "0.5", features = ["aac", "alac", "aiff", "flac", "isomp4", "mpa", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+
+# Used only by the plugin's own Windows OLE drag & drop target
+# (src/win_drop.rs); bindings only, no build script.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+rfd = "0.14"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+
+[profile.release]
+lto = "thin"
+opt-level = 3
