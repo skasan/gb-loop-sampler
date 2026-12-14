@@ -1,0 +1,20 @@
+# build output (several GB) — never commit
+/target/
+dist/
+*.vst3
+*.exe
+# Apple / GarageBand material — must never be published
+*.ipa
+*.car
+*.cst
+*.def
+ipa_work*/
+# local logs
+*.log
+# local design previews and packaging scripts
+design_preview*.html
+design_preview*.png
+make_preview*.py
+shape_adsr_explain.png
+package_v*.sh
+restore_mingw.sh
