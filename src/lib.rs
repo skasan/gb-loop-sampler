@@ -1,4 +1,4 @@
-// GB Loop Sampler v2.2.0
+// GB Loop Sampler v2.2.1
 // A sampler rebuilt strictly on the decoded GarageBand 2.1.1 (iOS 9 era)
 // EasySampler specification:
 //  - Edit views: TRIM (region only) / LOOP (loop range, separate screen) /
@@ -1437,8 +1437,54 @@ impl Vst3Plugin for GbLoopSampler {
 /// first in normal playback); running attack/decay from zero would
 /// make the file's own loop point jump. With the loop off, one_loop
 /// is the whole region once, rendered like a normal held note.
+/// Plain-value snapshot of the settings WAV export needs, so the
+/// export (including the modal save dialog) can run on its own
+/// thread: opening a native modal dialog from inside the editor's
+/// frame handler re-enters the window procedure while baseview
+/// holds a RefCell borrow, which crashes the host.
+#[derive(Clone, Copy)]
+pub struct ExportSettings {
+    pub region_start: f32,
+    pub region_end: f32,
+    pub loop_start: f32,
+    pub loop_end: f32,
+    pub loop_enabled: bool,
+    pub loop_xfade_ms: f32,
+    pub coarse_tune: f32,
+    pub fine_tune: f32,
+    pub amp_attack: f32,
+    pub amp_decay: f32,
+    pub amp_sustain: f32,
+    pub amp_release: f32,
+    pub volume_db: f32,
+    pub fade_in_ms: f32,
+    pub fade_out_ms: f32,
+}
+
+impl ExportSettings {
+    pub fn from_params(params: &SamplerParams) -> Self {
+        Self {
+            region_start: params.region_start.value(),
+            region_end: params.region_end.value(),
+            loop_start: params.loop_start.value(),
+            loop_end: params.loop_end.value(),
+            loop_enabled: params.loop_enabled.value(),
+            loop_xfade_ms: params.loop_xfade.value(),
+            coarse_tune: params.coarse_tune.value() as f32,
+            fine_tune: params.fine_tune.value() as f32,
+            amp_attack: params.amp_attack.value(),
+            amp_decay: params.amp_decay.value(),
+            amp_sustain: params.amp_sustain.value(),
+            amp_release: params.amp_release.value(),
+            volume_db: params.volume.value(),
+            fade_in_ms: params.fade_in.value(),
+            fade_out_ms: params.fade_out.value(),
+        }
+    }
+}
+
 pub fn render_export(
-    params: &SamplerParams,
+    params: &ExportSettings,
     s: &SampleData,
     seconds: f64,
     one_loop: bool,
@@ -1449,25 +1495,25 @@ pub fn render_export(
     let frac = |v: f32, default: f64| -> f64 {
         if v.is_finite() { (v as f64 * len).clamp(0.0, len) } else { default * len }
     };
-    let mut rs = frac(params.region_start.value(), 0.0);
-    let re = frac(params.region_end.value(), 1.0);
+    let mut rs = frac(params.region_start, 0.0);
+    let re = frac(params.region_end, 1.0);
     if rs > re { rs = re; }
-    let loop_on = params.loop_enabled.value();
+    let loop_on = params.loop_enabled;
     let (mut ls, mut le) = (
-        frac(params.loop_start.value(), 0.0).clamp(rs, re),
-        frac(params.loop_end.value(), 1.0).clamp(rs, re),
+        frac(params.loop_start, 0.0).clamp(rs, re),
+        frac(params.loop_end, 1.0).clamp(rs, re),
     );
     if loop_on && le - ls < 1.0 { ls = rs; le = re; }
     let loop_len = (le - ls).max(1.0);
-    let xfade = (params.loop_xfade.value() as f64 / 1000.0 * sr).min(loop_len * 0.45);
+    let xfade = (params.loop_xfade_ms as f64 / 1000.0 * sr).min(loop_len * 0.45);
     let tune_factor = 2f64.powf(
-        (params.coarse_tune.value() as f64 + params.fine_tune.value() as f64 / 100.0) / 12.0,
+        (params.coarse_tune as f64 + params.fine_tune as f64 / 100.0) / 12.0,
     );
     let adsr = [
-        env_seconds(params.amp_attack.value()),
-        env_seconds(params.amp_decay.value()),
-        env_sustain(params.amp_sustain.value()),
-        env_seconds(params.amp_release.value()),
+        env_seconds(params.amp_attack),
+        env_seconds(params.amp_decay),
+        env_sustain(params.amp_sustain),
+        env_seconds(params.amp_release),
     ];
     // One seamless loop cycle (see the doc comment above).
     let cycle = one_loop && loop_on;
@@ -1476,13 +1522,13 @@ pub fn render_export(
     } else {
         (seconds - adsr[3] * 1.1).max(0.0)
     };
-    let vol = util::db_to_gain(params.volume.value()) as f64;
+    let vol = util::db_to_gain(params.volume_db) as f64;
     let fi_s = if cycle {
         0.0
     } else {
-        params.fade_in.value() as f64 / 1000.0
+        params.fade_in_ms as f64 / 1000.0
     };
-    let fo_frames = params.fade_out.value() as f64 / 1000.0 * sr;
+    let fo_frames = params.fade_out_ms as f64 / 1000.0 * sr;
     let mut env = EnvState::new(0);
     let mut pos = if cycle { ls } else { rs };
     let mut wrapped = cycle;

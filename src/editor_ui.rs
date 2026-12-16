@@ -24,7 +24,7 @@
 // keypad for hosts that do not forward keystrokes). Files load via the
 // built-in browser or by drag & drop onto the window.
 use crate::audio_file::{is_supported_audio, load_sample, SampleData};
-use crate::{render_export, write_wav_new, SamplerParams};
+use crate::{render_export, write_wav_new, ExportSettings, SamplerParams};
 use nih_plug::prelude::*;
 use nih_plug_egui::egui;
 use std::sync::{Arc, Mutex, RwLock};
@@ -124,8 +124,8 @@ fn sample_dur(sample: &SharedSample) -> f32 {
 fn get_plain(params: &SamplerParams, id: &str, sample: &SharedSample) -> Option<String> {
     let dur = sample_dur(sample);
     Some(match id {
-        "coarse" => format!("{}", params.coarse_tune.value()),
-        "fine" => format!("{}", params.fine_tune.value()),
+        "coarse" => format!("{}", params.coarse_tune),
+        "fine" => format!("{}", params.fine_tune),
         "region_start" => format!("{:.3}", params.region_start.value() * dur),
         "region_end" => format!("{:.3}", params.region_end.value() * dur),
         "loop_start" => format!("{:.3}", params.loop_start.value() * dur),
@@ -1426,8 +1426,31 @@ const FINE_MAG: f32 = 10.0;
 /// `<name>_NNN.wav` with the first free number, and the file is
 /// created with create_new, so an existing file is never
 /// overwritten. Returns a status line for the UI.
+static EXPORT_PENDING: std::sync::Mutex<
+    Option<std::sync::mpsc::Receiver<String>>,
+> = std::sync::Mutex::new(None);
+
+fn export_pending() -> Option<std::sync::mpsc::Receiver<String>> {
+    // Take-and-put-back is avoided by peeking through try_recv in the
+    // caller via a clone of the channel end is not possible, so the
+    // receiver is moved out and restored by the caller when pending.
+    EXPORT_PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn set_export_pending(rx: std::sync::mpsc::Receiver<String>) {
+    *EXPORT_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+}
+
+fn export_is_pending() -> bool {
+    EXPORT_PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+fn clear_export_pending() {
+    *EXPORT_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn export_wav(
-    params: &SamplerParams,
+    params: &ExportSettings,
     snapshot: &Option<Arc<SampleData>>,
     sample_path: &Arc<Mutex<String>>,
     name: &str,
@@ -1484,18 +1507,18 @@ fn export_wav(
         // loop is off).
         let len = s.frames.len() as f64;
         let frac = |v: f32| (v as f64 * len).clamp(0.0, len);
-        let (rs, re) = (frac(params.region_start.value()), frac(params.region_end.value()));
-        let (ls, le) = if params.loop_enabled.value() {
+        let (rs, re) = (frac(params.region_start), frac(params.region_end));
+        let (ls, le) = if params.loop_enabled {
             (
-                frac(params.loop_start.value()).clamp(rs, re),
-                frac(params.loop_end.value()).clamp(rs, re),
+                frac(params.loop_start).clamp(rs, re),
+                frac(params.loop_end).clamp(rs, re),
             )
         } else {
             (rs, re)
         };
         let frames_len = if le - ls < 1.0 { (re - rs).max(1.0) } else { le - ls };
         let tune = 2f64.powf(
-            (params.coarse_tune.value() as f64 + params.fine_tune.value() as f64 / 100.0)
+            (params.coarse_tune as f64 + params.fine_tune as f64 / 100.0)
                 / 12.0,
         );
         (frames_len / tune.max(0.001)) / s.sample_rate as f64
@@ -1617,9 +1640,27 @@ fn draw_loop(
     });
     ui.add_space(4.0);
 
+    // Poll a running export (it runs on its own thread; see
+    // ExportSettings for why the save dialog must not open here).
+    if let Some(rx) = export_pending() {
+        match rx.try_recv() {
+            Ok(status) => {
+                clear_export_pending();
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("export-status"), status));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                set_export_pending(rx);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                clear_export_pending();
+            }
+        }
+    }
+
     // ---- WAV export: button opens a dialog (keeps LOOP view tidy) ----
     ui.horizontal(|ui| {
-        let can = snapshot.is_some();
+        let can = snapshot.is_some() && !export_is_pending();
         // Right-aligned: use the empty right margin of the LOOP view.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui.add_enabled(can, egui::Button::new("WAV出力")).clicked() {
@@ -1714,10 +1755,23 @@ fn draw_loop(
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("出力").clicked() {
-                        let status =
-                            export_wav(params, &snapshot, sample_path, &name, secs, one_loop);
+                        let settings = ExportSettings::from_params(params);
+                        let snapshot2 = snapshot.clone();
+                        let path2 = sample_path.clone();
+                        let name2 = name.clone();
+                        let (tx, rx) = std::sync::mpsc::channel::<String>();
+                        set_export_pending(rx);
+                        std::thread::spawn(move || {
+                            let status = export_wav(
+                                &settings, &snapshot2, &path2, &name2, secs, one_loop,
+                            );
+                            let _ = tx.send(status);
+                        });
                         ui.data_mut(|d| {
-                            d.insert_temp(egui::Id::new("export-status"), status)
+                            d.insert_temp(
+                                egui::Id::new("export-status"),
+                                "保存先を選択中…".to_string(),
+                            )
                         });
                         open = false;
                     }
@@ -2113,8 +2167,8 @@ fn draw_tune(
         ui.label(
             egui::RichText::new(format!(
                 "現在の実効チューニング: Coarse {:+} st / Fine {:+} cents",
-                params.coarse_tune.value(),
-                params.fine_tune.value()
+                params.coarse_tune,
+                params.fine_tune
             ))
             .color(TAB),
         );
