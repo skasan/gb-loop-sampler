@@ -158,6 +158,71 @@ fn unit_of(id: &str) -> &'static str {
     }
 }
 
+/// The one keypad used by every numeric input (right-click popup
+/// and the WAV export dialog), so the layout is identical
+/// everywhere. Keys that cannot produce a valid value on the
+/// current screen (e.g. "-" / "±" where negatives are impossible)
+/// are drawn dark and do not accept input.
+fn numeric_keypad(ui: &mut egui::Ui, text: &mut String, allow_negative: bool, max_len: usize) {
+    let rows: [[&str; 4]; 3] = [
+        ["7", "8", "9", "X"],
+        ["4", "5", "6", "C"],
+        ["1", "2", "3", "-"],
+    ];
+    let mut press = |ui: &mut egui::Ui, k: &str, w: f32| {
+        let disabled = !allow_negative && (k == "-" || k == "±");
+        let col = if disabled {
+            egui::Color32::from_rgb(70, 70, 70)
+        } else {
+            TEXT
+        };
+        let button = egui::Button::new(egui::RichText::new(k).size(22.0).color(col));
+        let resp = ui
+            .add_enabled_ui(!disabled, |ui| ui.add_sized([w, 52.0], button))
+            .inner;
+        if !disabled && resp.clicked() {
+            match k {
+                "X" => {
+                    text.pop();
+                }
+                "C" => text.clear(),
+                "-" | "±" => {
+                    if text.starts_with('-') {
+                        text.remove(0);
+                    } else {
+                        text.insert(0, '-');
+                    }
+                }
+                "." => {
+                    if !text.contains('.') && text.len() < max_len {
+                        text.push('.');
+                    }
+                }
+                _ => {
+                    if text.len() < max_len {
+                        text.push_str(k);
+                    }
+                }
+            }
+        }
+    };
+    for row in rows {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for k in row {
+                press(ui, k, 82.0);
+            }
+        });
+        ui.add_space(8.0);
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        press(ui, "0", 172.0);
+        press(ui, ".", 82.0);
+        press(ui, "±", 82.0);
+    });
+}
+
 fn apply_edit(params: &SamplerParams, setter: &ParamSetter, id: &str, text: &str, sample: &SharedSample) {
     let v: f64 = match text.trim().parse::<f64>() {
         Ok(v) if v.is_finite() => v,
@@ -706,51 +771,8 @@ pub fn draw(
                     resp.request_focus();
                 }
                 ui.add_space(10.0);
-                // Uniform aligned keypad grid. The delete key is labelled
-                // with the ASCII symbol "X" (per correction): the
-                // previous backspace glyph was not present in the
-                // embedded font and rendered as a rectangle, and a
-                // Japanese word would clash with the digit/symbol keys.
-                let keys: [[&str; 4]; 4] = [
-                    ["7", "8", "9", "X"],
-                    ["4", "5", "6", "C"],
-                    ["1", "2", "3", "-"],
-                    ["0", ".", "00", "±"],
-                ];
-                egui::Grid::new("numeric-keypad")
-                    .num_columns(4)
-                    .spacing([8.0, 8.0])
-                    .show(ui, |ui| {
-                        for row in keys {
-                            for k in row {
-                                let button = egui::Button::new(
-                                    egui::RichText::new(k).size(22.0).color(TEXT),
-                                );
-                                if ui.add_sized([82.0, 52.0], button).clicked() {
-                                    match k {
-                                        "X" => {
-                                            st.text.pop();
-                                        }
-                                        "C" => st.text.clear(),
-                                        "-" | "±" => {
-                                            if st.text.starts_with('-') {
-                                                st.text.remove(0);
-                                            } else {
-                                                st.text.insert(0, '-');
-                                            }
-                                        }
-                                        "." => {
-                                            if !st.text.contains('.') {
-                                                st.text.push('.');
-                                            }
-                                        }
-                                        _ => st.text.push_str(k),
-                                    }
-                                }
-                            }
-                            ui.end_row();
-                        }
-                    });
+                let allow_negative = matches!(st.id, "coarse" | "fine" | "volume");
+                numeric_keypad(ui, &mut st.text, allow_negative, 16);
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let ok = egui::Button::new(egui::RichText::new("OK").size(19.0).color(TEXT));
@@ -758,7 +780,7 @@ pub fn draw(
                         apply = true;
                     }
                     let cancel =
-                        egui::Button::new(egui::RichText::new("キャンセル").size(19.0).color(TEXT));
+                        egui::Button::new(egui::RichText::new("Cancel").size(19.0).color(TEXT));
                     if ui.add_sized([172.0, 48.0], cancel).clicked() {
                         close = true;
                     }
@@ -991,7 +1013,7 @@ fn draw_browser(
         {
             act_open = b.selected.clone();
         }
-        if ui.button("キャンセル").clicked() {
+        if ui.button("Cancel").clicked() {
             act_close = true;
         }
         ui.label(
@@ -1677,7 +1699,7 @@ fn draw_loop(
         egui::Window::new("WAV出力")
             .collapsible(false)
             .resizable(false)
-            .default_size(egui::vec2(360.0, 220.0))
+            .default_size(egui::vec2(392.0, 452.0))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ui.ctx(), |ui| {
                 let name_id = egui::Id::new("export-name");
@@ -1687,7 +1709,7 @@ fn draw_loop(
                     .data_mut(|d| d.get_temp::<String>(name_id))
                     .unwrap_or_else(|| "synth".to_string());
                 let mut secs: f64 =
-                    ui.data_mut(|d| d.get_temp::<f64>(secs_id)).unwrap_or(2.0);
+                    ui.data_mut(|d| d.get_temp::<f64>(secs_id)).unwrap_or(5.0);
                 let mut one_loop: bool =
                     ui.data_mut(|d| d.get_temp::<bool>(one_id)).unwrap_or(false);
                 ui.horizontal(|ui| {
@@ -1712,32 +1734,7 @@ fn draw_loop(
                 });
                 if !one_loop {
                     ui.add_space(4.0);
-                    egui::Grid::new("export-keypad")
-                        .spacing(egui::vec2(6.0, 6.0))
-                        .show(ui, |ui| {
-                            for (i, key) in
-                                ["7", "8", "9", "4", "5", "6", "1", "2", "3", ".", "0", "X"]
-                                    .iter()
-                                    .enumerate()
-                            {
-                                if ui
-                                    .add_sized(
-                                        egui::vec2(52.0, 36.0),
-                                        egui::Button::new(*key),
-                                    )
-                                    .clicked()
-                                {
-                                    if *key == "X" {
-                                        secs_text.pop();
-                                    } else if secs_text.len() < 8 {
-                                        secs_text.push_str(key);
-                                    }
-                                }
-                                if i % 3 == 2 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
+                    numeric_keypad(ui, &mut secs_text, false, 8);
                 }
                 if let Ok(v) = secs_text.parse::<f64>() {
                     if v.is_finite() {
@@ -1775,7 +1772,7 @@ fn draw_loop(
                         });
                         open = false;
                     }
-                    if ui.button("キャンセル").clicked() {
+                    if ui.button("Cancel").clicked() {
                         open = false;
                     }
                 });
