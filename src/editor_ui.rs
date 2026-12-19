@@ -57,6 +57,35 @@ const PILL: egui::Color32 = egui::Color32::from_rgb(14, 17, 22);
 const ENV_COL: egui::Color32 = egui::Color32::from_rgb(124, 196, 255);
 const THUMB: egui::Color32 = egui::Color32::from_rgb(219, 226, 233);
 
+/// Common numeric-readout format for every view (TRIM / LOOP / TUNE /
+/// SHAPE), by request: the label in TAB and the value in TEXT, both
+/// 13 pt proportional, shown as "Label: value" items in one row under
+/// the view's main control. The drawn sliders and knobs use the same
+/// size and colours for their label/value text.
+const READOUT_SIZE: f32 = 13.0;
+
+/// One row of "Label: value" numeric readouts in the common format.
+fn readout_row(ui: &mut egui::Ui, items: &[(&str, String)]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, (label, value)) in items.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(18.0);
+            }
+            ui.label(
+                egui::RichText::new(format!("{}:", label))
+                    .size(READOUT_SIZE)
+                    .color(TAB),
+            );
+            ui.label(
+                egui::RichText::new(value.clone())
+                    .size(READOUT_SIZE)
+                    .color(TEXT),
+            );
+        }
+    });
+}
+
 /// Fixed height of the TRIM/LOOP/TUNE/SHAPE content area. Every view is
 /// laid out inside this same height and any unused space is left blank,
 /// so the Output Volume row and the keyboard below it start at exactly
@@ -331,14 +360,14 @@ fn drawn_slider(
         egui::pos2(rect.left(), rect.top() + 8.0),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(READOUT_SIZE),
         TAB,
     );
     painter.text(
         egui::pos2(rect.right(), rect.top() + 8.0),
         egui::Align2::RIGHT_CENTER,
         value_text,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(READOUT_SIZE),
         TEXT,
     );
     let track = egui::Rect::from_min_max(
@@ -394,7 +423,7 @@ fn drawn_knob(
         egui::pos2(rect.center().x, rect.top() + 10.0),
         egui::Align2::CENTER_CENTER,
         label,
-        egui::FontId::proportional(14.0),
+        egui::FontId::proportional(READOUT_SIZE),
         TAB,
     );
     let c = egui::pos2(rect.center().x, rect.top() + 102.0);
@@ -441,7 +470,7 @@ fn drawn_knob(
         egui::pos2(rect.center().x, rect.bottom() - 14.0),
         egui::Align2::CENTER_CENTER,
         value_text,
-        egui::FontId::proportional(15.0),
+        egui::FontId::proportional(READOUT_SIZE),
         TEXT,
     );
     // Fractional position accumulator: the parameter itself is an
@@ -559,8 +588,8 @@ pub fn draw(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push((n, 0.0, false));
-                ui.data_mut(|d| d.insert_temp(egui::Id::new("kb-down"), false));
             }
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("kb-down"), false));
             draw_browser(ui, browser, sample, sample_path);
             return;
         }
@@ -625,7 +654,15 @@ pub fn draw(
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(130.0, 28.0), egui::Sense::click());
                 let painter = ui.painter_at(rect);
-                let fill = if active {
+                // Pressed state, matched to the original UIButton
+                // highlighted behaviour (UIモーション解読_再生位置と
+                // ボタン_2026-12-19): immediate darkening, no
+                // animation, and the title drops 1pt while held
+                // (switchViewDownAction:). Reaction stays on release.
+                let pressed = resp.is_pointer_button_down_on();
+                let fill = if pressed {
+                    egui::Color32::from_rgb(8, 10, 13)
+                } else if active {
                     egui::Color32::from_rgb(36, 30, 18)
                 } else if resp.hovered() {
                     egui::Color32::from_rgb(26, 31, 38)
@@ -647,7 +684,7 @@ pub fn draw(
                     TAB
                 };
                 painter.text(
-                    rect.center(),
+                    rect.center() + egui::vec2(0.0, if pressed { 1.0 } else { 0.0 }),
                     egui::Align2::CENTER_CENTER,
                     label,
                     egui::FontId::proportional(15.0),
@@ -1041,6 +1078,281 @@ fn draw_browser(
 }
 
 // ---------------------------------------------------------------------------
+// TRIM / LOOP range dragging, matched to the decoded GarageBand 2.1.1
+// MAUIResizeHandleView behaviour (UIモーション解読_TRIM_LOOP端_2026-12-19):
+// relative 1:1 drag (the edge moves by the pointer's travel from the
+// grab point, never jumps to the pointer), band hit-testing inside the
+// range frame with right-edge priority, body drag moves the whole
+// range, minimum lengths 2.5% of the file (region) / 5.4% of the region
+// (loop) with only the grabbed edge stopping, and a 0.5 s long-press
+// that zooms the waveform x3 around the grabbed edge over a 0.75 s
+// animation (sensitivity 1/3 while zoomed), animating back on release.
+// The band width / too-small threshold live in an asset dictionary in
+// the original and could not be read; 28 px / 16 px are chosen here
+// (band a little wider than the 26 px handle circles).
+// ---------------------------------------------------------------------------
+const MIN_REGION_LEN: f32 = 0.025;
+const MIN_LOOP_FRAC: f32 = 0.054;
+const LONG_PRESS_SECS: f64 = 0.5;
+const LONG_PRESS_STILL_PX: f32 = 8.0;
+const ZOOM_MAG: f32 = 3.0;
+const ZOOM_ANIM_SECS: f64 = 0.75;
+const HANDLE_BAND_PX: f32 = 28.0;
+const HANDLE_MIN_PX: f32 = 16.0;
+
+/// State of an in-progress TRIM/LOOP range press. Handle ids follow the
+/// original: 0 = left edge, 1 = right edge, 4 = body (whole range).
+#[derive(Clone, Copy, Default)]
+struct RangeDragState {
+    handle: u8,
+    press_time: f64,
+    press_pos: egui::Pos2,
+    /// Pointer moved beyond the stillness tolerance before the
+    /// long-press fired: this press stays a normal drag.
+    moved: bool,
+    /// Long-press fired: x3 zoom is animating in / active.
+    zoom: bool,
+    zoom_time: f64,
+    /// Range values the current drag segment is relative to (rebased
+    /// when the zoom fires, so the edge does not jump).
+    start_a: f32,
+    start_b: f32,
+    /// Loop range at press time (TRIM only: the original re-clamps the
+    /// loop against the region from the drag-start loop values).
+    old_loop: (f32, f32),
+    /// Ratio kept fixed on screen during the zoom, and its screen
+    /// fraction across the waveform.
+    anchor_ratio: f32,
+    anchor_frac: f32,
+    /// Released while zoomed: the view is animating back.
+    releasing: bool,
+    release_time: f64,
+    release_view: (f32, f32),
+}
+
+/// Band hit-test inside the range frame [xa, xb], original priority:
+/// right edge, then left edge, then body. A range narrower than
+/// HANDLE_MIN_PX is body-only. Outside the frame: no grab.
+fn pick_range_handle(p: egui::Pos2, inner: egui::Rect, xa: f32, xb: f32) -> Option<u8> {
+    if !inner.contains(p) || p.x < xa || p.x > xb {
+        return None;
+    }
+    if xb - xa < HANDLE_MIN_PX {
+        return Some(4);
+    }
+    if p.x >= xb - HANDLE_BAND_PX {
+        Some(1)
+    } else if p.x < xa + HANDLE_BAND_PX {
+        Some(0)
+    } else {
+        Some(4)
+    }
+}
+
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The displayed ratio window for this frame: the base window, zoomed
+/// x3 around the anchor while a long-press zoom is active, easing over
+/// ZOOM_ANIM_SECS in both directions (UIView's default curve).
+fn range_view(
+    st: Option<&RangeDragState>,
+    base: (f32, f32),
+    now: f64,
+) -> (f32, f32) {
+    let Some(st) = st else { return base };
+    if st.releasing {
+        let t = ease_in_out(((now - st.release_time) / ZOOM_ANIM_SECS) as f32);
+        return (
+            st.release_view.0 + (base.0 - st.release_view.0) * t,
+            st.release_view.1 + (base.1 - st.release_view.1) * t,
+        );
+    }
+    if !st.zoom {
+        return base;
+    }
+    let width = (base.1 - base.0) / ZOOM_MAG;
+    let target = (
+        st.anchor_ratio - st.anchor_frac * width,
+        st.anchor_ratio + (1.0 - st.anchor_frac) * width,
+    );
+    let t = ease_in_out(((now - st.zoom_time) / ZOOM_ANIM_SECS) as f32);
+    (
+        base.0 + (target.0 - base.0) * t,
+        base.1 + (target.1 - base.1) * t,
+    )
+}
+
+/// One drag step: relative 1:1 from the grab point (integer-pixel
+/// travel, as the original truncates frame coordinates), clamped to
+/// [lo, hi] with the minimum length; only the grabbed edge stops, the
+/// body keeps its length. `view_span` is the currently displayed ratio
+/// span, so sensitivity falls to 1/3 as the zoom completes.
+fn range_drag_values(
+    st: &RangeDragState,
+    p: egui::Pos2,
+    inner_width: f32,
+    view_span: f32,
+    lo: f32,
+    hi: f32,
+    min_len: f32,
+) -> (f32, f32) {
+    let delta = (p.x - st.press_pos.x).trunc() / inner_width * view_span;
+    // A range loaded from an older project (or set numerically) can be
+    // shorter than the original minimum; capping the minimum at the
+    // current length stops the grabbed edge jumping outward to reach
+    // the minimum on the first drag frame. It can still only grow.
+    let min_len = min_len.min((st.start_b - st.start_a).max(0.0));
+    match st.handle {
+        0 => (
+            (st.start_a + delta).clamp(lo, (st.start_b - min_len).max(lo)),
+            st.start_b,
+        ),
+        1 => (
+            st.start_a,
+            (st.start_b + delta).clamp((st.start_a + min_len).min(hi), hi),
+        ),
+        _ => {
+            let len = st.start_b - st.start_a;
+            if len >= hi - lo {
+                (lo, hi)
+            } else {
+                let a = (st.start_a + delta).clamp(lo, hi - len);
+                (a, a + len)
+            }
+        }
+    }
+}
+
+/// Shared press/drag/release handling for the TRIM and LOOP waveforms.
+/// Returns the new (a, b) while dragging. `base` is the unzoomed
+/// displayed window, `view` the current one, `bounds`/`min_len` the
+/// clamp rules, `old_loop` is only used by TRIM's loop re-clamp.
+#[allow(clippy::too_many_arguments)]
+fn range_drag_step(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    state_id: egui::Id,
+    down_id: egui::Id,
+    inner: egui::Rect,
+    base: (f32, f32),
+    view: (f32, f32),
+    a: f32,
+    b: f32,
+    bounds: (f32, f32),
+    min_len: f32,
+    old_loop: (f32, f32),
+) -> Option<(f32, f32)> {
+    let now = ui.ctx().input(|i| i.time);
+    let was_down: bool = ui.data_mut(|d| d.get_temp(down_id)).unwrap_or(false);
+    let down = response.is_pointer_button_down_on()
+        && ui.ctx().input(|i| i.pointer.primary_down());
+    let x_of = |ratio: f32| {
+        inner.left() + (ratio - view.0) / (view.1 - view.0) * inner.width()
+    };
+    let mut result = None;
+    if down && !was_down {
+        if let Some(p) = response.interact_pointer_pos() {
+            if let Some(h) = pick_range_handle(p, inner, x_of(a), x_of(b)) {
+                let anchor_ratio = match h {
+                    0 => a,
+                    1 => b,
+                    _ => view.0 + (p.x - inner.left()) / inner.width() * (view.1 - view.0),
+                };
+                ui.data_mut(|d| {
+                    d.insert_temp(
+                        state_id,
+                        RangeDragState {
+                            handle: h,
+                            press_time: now,
+                            press_pos: p,
+                            moved: false,
+                            zoom: false,
+                            zoom_time: 0.0,
+                            start_a: a,
+                            start_b: b,
+                            old_loop,
+                            anchor_ratio,
+                            anchor_frac: (anchor_ratio - base.0) / (base.1 - base.0),
+                            releasing: false,
+                            release_time: 0.0,
+                            release_view: base,
+                        },
+                    )
+                });
+            } else {
+                // Press outside the frame cancels any zoom-out.
+                ui.data_mut(|d| d.remove_temp::<RangeDragState>(state_id));
+            }
+        }
+    } else if down {
+        if let (Some(p), Some(mut st)) = (
+            response.interact_pointer_pos(),
+            ui.data_mut(|d| d.get_temp::<RangeDragState>(state_id)),
+        ) {
+            if !st.releasing {
+                if !st.zoom {
+                    if p.distance(st.press_pos) > LONG_PRESS_STILL_PX {
+                        st.moved = true;
+                    }
+                    if !st.moved && now - st.press_time >= LONG_PRESS_SECS {
+                        // Long-press fired: zoom x3 around the grabbed
+                        // edge, rebasing the drag so nothing jumps.
+                        st.zoom = true;
+                        st.zoom_time = now;
+                        st.press_pos = p;
+                        st.start_a = a;
+                        st.start_b = b;
+                        st.anchor_ratio = match st.handle {
+                            0 => a,
+                            1 => b,
+                            _ => st.anchor_ratio,
+                        };
+                        st.anchor_frac =
+                            (st.anchor_ratio - base.0) / (base.1 - base.0);
+                    }
+                }
+                result = Some(range_drag_values(
+                    &st,
+                    p,
+                    inner.width(),
+                    view.1 - view.0,
+                    bounds.0,
+                    bounds.1,
+                    min_len,
+                ));
+                ui.data_mut(|d| d.insert_temp(state_id, st));
+            }
+        }
+    }
+    if !down && was_down {
+        if let Some(mut st) = ui.data_mut(|d| d.get_temp::<RangeDragState>(state_id)) {
+            if st.zoom && !st.releasing {
+                // Animate the zoom back out over ZOOM_ANIM_SECS.
+                st.releasing = true;
+                st.release_time = now;
+                st.release_view = view;
+                ui.data_mut(|d| d.insert_temp(state_id, st));
+            } else if !st.releasing {
+                ui.data_mut(|d| d.remove_temp::<RangeDragState>(state_id));
+            }
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(down_id, down));
+    // Time-based motion (long-press, zoom animation) needs frames
+    // even while the pointer is still.
+    if ui
+        .data_mut(|d| d.get_temp::<RangeDragState>(state_id))
+        .is_some()
+    {
+        ui.ctx().request_repaint();
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
 // TRIM view: waveform + region handles only. The loop lives on its own
 // LOOP screen (draw_loop below), exactly as in the v1.5.0-era design.
 // ---------------------------------------------------------------------------
@@ -1081,13 +1393,20 @@ fn draw_trim(
     painter.rect_filled(rect.shrink(8.0), 8.0, INSET);
 
     let inner = rect.shrink(14.0);
-    // The display window is always the whole file. (The mouse-wheel
-    // horizontal zoom that used to live here was removed by
-    // request; fine adjustment now happens on the LOOP screen via the
-    // long-press magnification, like the latest GarageBand.)
-    let (z0, span, z1) = (0.0f32, 1.0f32, 1.0f32);
-    let x_of = |ratio: f32| inner.left() + (ratio - z0) / span * inner.width();
-    let ratio_at = |x: f32| z0 + ((x - inner.left()) / inner.width()) * span;
+    // The display window is the whole file, zoomed x3 around the
+    // grabbed edge while a long-press zoom is active (decoded 2.1.1
+    // behaviour; see RangeDragState).
+    let td_id = egui::Id::new("trim-drag-state");
+    let now = ui.ctx().input(|i| i.time);
+    let mut td: Option<RangeDragState> = ui.data_mut(|d| d.get_temp(td_id));
+    if td.map(|st| st.releasing && now - st.release_time >= ZOOM_ANIM_SECS).unwrap_or(false) {
+        ui.data_mut(|d| d.remove_temp::<RangeDragState>(td_id));
+        td = None;
+    }
+    let base = (0.0f32, 1.0f32);
+    let view = range_view(td.as_ref(), base, now);
+    let span = view.1 - view.0;
+    let x_of = |ratio: f32| inner.left() + (ratio - view.0) / span * inner.width();
 
     if let Some(s) = &snapshot {
         // Shade outside the region
@@ -1130,11 +1449,17 @@ fn draw_trim(
                 );
             }
         }
-        let peaks = peaks_for_range(s, z0, z1, inner.width() as usize);
+        let pv0 = view.0.max(0.0);
+        let pv1 = view.1.min(1.0);
+        let pw = (((pv1 - pv0) / span * inner.width()).round() as usize).max(1);
+        let peaks = peaks_for_range(s, pv0, pv1, pw);
         let mid = inner.center().y;
         let amp = inner.height() * 0.46;
         for (i, (mn, mx)) in peaks.iter().enumerate() {
-            let x = inner.left() + i as f32 + 0.5;
+            let x = x_of(pv0) + i as f32 + 0.5;
+            if x < inner.left() || x > inner.right() {
+                continue;
+            }
             painter.line_segment(
                 [egui::pos2(x, mid - mx * amp), egui::pos2(x, mid - mn * amp)],
                 egui::Stroke::new(1.0_f32, WAVE_BLUE),
@@ -1148,7 +1473,7 @@ fn draw_trim(
         // Playhead: a white vertical line (with a small triangle at the
         // top) at the newest voice's current playback position, so a
         // looping note shows where in the waveform it is cycling.
-        if ph >= 0.0 {
+        if ph >= view.0 && ph <= view.1 {
             let px = x_of(ph).clamp(inner.left(), inner.right());
             let col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200);
             painter.line_segment(
@@ -1170,9 +1495,8 @@ fn draw_trim(
         // sits exactly ON the edge (not +2): with the old +2 offset the
         // circle (radius 13) reached 1 px past the panel rect and its
         // bottom was clipped by the painter's clip rect.
-        let td_id = egui::Id::new("trim-drag-state");
-        let td: Option<LoopDragState> = ui.data_mut(|d| d.get_temp(td_id));
-        let fine_handle: Option<u8> = td.filter(|st| st.fine).map(|st| st.handle);
+        let active_handle: Option<u8> =
+            td.filter(|st| !st.releasing).map(|st| st.handle);
         let handle = |painter: &egui::Painter, x: f32, col: egui::Color32, glyph: &str, fine: bool| {
             let c = egui::pos2(x, if fine { inner.bottom() - 2.0 } else { inner.bottom() });
             let r = if fine { 16.0 } else { 13.0 };
@@ -1193,43 +1517,8 @@ fn draw_trim(
                 egui::Color32::from_rgb(10, 10, 10),
             );
         };
-        handle(&painter, x_of(rs), WAVE_BLUE, ">", fine_handle == Some(0));
-        handle(&painter, x_of(re), WAVE_BLUE, "<", fine_handle == Some(1));
-        // Magnified strip while a long-press is held (same as LOOP).
-        if let Some(st) = td.filter(|st| st.fine) {
-            let h_ratio = if st.handle == 0 { rs } else { re };
-            let win = span / FINE_MAG;
-            let w0 = (h_ratio - win * 0.5).clamp(0.0, (1.0 - win).max(0.0));
-            let w1 = w0 + win;
-            let strip = egui::Rect::from_min_max(
-                egui::pos2(inner.left() + 6.0, inner.top() + 6.0),
-                egui::pos2(inner.right() - 6.0, inner.top() + 62.0),
-            );
-            painter.rect_filled(strip, 6.0, INSET);
-            painter.rect_stroke(strip, 6.0, egui::Stroke::new(1.5_f32, AMBER), egui::StrokeKind::Inside);
-            let mpeaks = peaks_for_range(s, w0, w1, strip.width() as usize);
-            let mmid = strip.center().y;
-            let mamp = strip.height() * 0.44;
-            for (i, (mn, mx)) in mpeaks.iter().enumerate() {
-                let x = strip.left() + i as f32 + 0.5;
-                painter.line_segment(
-                    [egui::pos2(x, mmid - mx * mamp), egui::pos2(x, mmid - mn * mamp)],
-                    egui::Stroke::new(1.0_f32, WAVE_BLUE),
-                );
-            }
-            let mx = strip.left() + (h_ratio - w0) / win * strip.width();
-            painter.line_segment(
-                [egui::pos2(mx, strip.top()), egui::pos2(mx, strip.bottom())],
-                egui::Stroke::new(2.0_f32, AMBER),
-            );
-            painter.text(
-                egui::pos2(strip.left() + 6.0, strip.top() + 9.0),
-                egui::Align2::LEFT_CENTER,
-                "拡大 x10",
-                egui::FontId::proportional(11.0),
-                AMBER,
-            );
-        }
+        handle(&painter, x_of(rs), WAVE_BLUE, ">", active_handle == Some(0));
+        handle(&painter, x_of(re), WAVE_BLUE, "<", active_handle == Some(1));
         painter.text(
             egui::pos2(inner.left() + 4.0, inner.top() + 10.0),
             egui::Align2::LEFT_CENTER,
@@ -1238,85 +1527,57 @@ fn draw_trim(
             WAVE_BLUE,
         );
 
-        // Press / drag with long-press magnification, same as LOOP:
-        // hold a handle still and the x10 strip appears; dragging
-        // then moves at 1/10 sensitivity. 0=region start, 1=end.
-        let down_id = egui::Id::new("trim-down");
-        let was_down: bool = ui.data_mut(|d| d.get_temp(down_id)).unwrap_or(false);
-        let down = response.is_pointer_button_down_on()
-            && ui.ctx().input(|i| i.pointer.primary_down());
-        let now = ui.ctx().input(|i| i.time);
-        let hy = inner.bottom();
+        // Press / drag: decoded 2.1.1 range handling (relative 1:1,
+        // band hit-test with right priority, body moves the whole
+        // region, minimum length 2.5% of the file, long-press x3
+        // zoom). 0=region start, 1=end, 4=body.
         let candidates: [(u8, f32); 2] = [(0, x_of(rs)), (1, x_of(re))];
-        if down && !was_down {
-            if let Some(p) = response.interact_pointer_pos() {
-                let mut best: Option<(u8, f32)> = None;
-                for (h, hx) in candidates {
-                    let d = ((p.x - hx).powi(2) + (p.y - hy).powi(2)).sqrt();
-                    if d < 26.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
-                        best = Some((h, d));
+        if let Some((na, nb)) = range_drag_step(
+            ui,
+            &response,
+            td_id,
+            egui::Id::new("trim-down"),
+            inner,
+            base,
+            view,
+            rs,
+            re,
+            (0.0, 1.0),
+            MIN_REGION_LEN,
+            (
+                params.loop_start.value(),
+                params.loop_end.value(),
+            ),
+        ) {
+            if na != rs {
+                set_norm(setter, &params.region_start, na);
+            }
+            if nb != re {
+                set_norm(setter, &params.region_end, nb);
+            }
+            if na != rs || nb != re {
+                // The original re-clamps the loop against the new
+                // region from the drag-start loop values; if what
+                // remains is under the minimum loop length (5.4% of
+                // the region), the loop resets to the whole region.
+                if let Some(st) =
+                    ui.data_mut(|d| d.get_temp::<RangeDragState>(td_id))
+                {
+                    let (mut nls, mut nle) =
+                        (st.old_loop.0.max(na), st.old_loop.1.min(nb));
+                    if nle - nls < MIN_LOOP_FRAC * (nb - na) {
+                        nls = na;
+                        nle = nb;
                     }
-                }
-                if let Some((h, _)) = best {
-                    ui.data_mut(|d| {
-                        d.insert_temp(
-                            td_id,
-                            LoopDragState {
-                                handle: h,
-                                press_time: now,
-                                press_pos: p,
-                                moved: false,
-                                fine: false,
-                                last_x: p.x,
-                                cur: if h == 0 { rs } else { re },
-                            },
-                        )
-                    });
+                    if nls != params.loop_start.value() {
+                        set_norm(setter, &params.loop_start, nls);
+                    }
+                    if nle != params.loop_end.value() {
+                        set_norm(setter, &params.loop_end, nle);
+                    }
                 }
             }
-        } else if down {
-            if let (Some(p), Some(mut st)) = (
-                response.interact_pointer_pos(),
-                ui.data_mut(|d| d.get_temp::<LoopDragState>(td_id)),
-            ) {
-                if !st.fine {
-                    if p.distance(st.press_pos) > LONG_PRESS_STILL_PX {
-                        st.moved = true;
-                    }
-                    if !st.moved && now - st.press_time >= LONG_PRESS_SECS {
-                        st.fine = true;
-                        st.last_x = p.x;
-                        st.cur = if st.handle == 0 { rs } else { re };
-                    }
-                }
-                if st.fine {
-                    let delta = (p.x - st.last_x) / inner.width() * span / FINE_MAG;
-                    st.last_x = p.x;
-                    st.cur += delta;
-                    match st.handle {
-                        0 => {
-                            st.cur = st.cur.clamp(0.0, (re - 0.001).max(0.0));
-                            set_norm(setter, &params.region_start, st.cur);
-                        }
-                        _ => {
-                            st.cur = st.cur.clamp((rs + 0.001).min(1.0), 1.0);
-                            set_norm(setter, &params.region_end, st.cur);
-                        }
-                    }
-                } else {
-                    let ratio = ratio_at(p.x).clamp(0.0, 1.0);
-                    match st.handle {
-                        0 => set_norm(setter, &params.region_start, ratio.min(re - 0.001)),
-                        _ => set_norm(setter, &params.region_end, ratio.max(rs + 0.001)),
-                    }
-                }
-                ui.data_mut(|d| d.insert_temp(td_id, st));
-            }
         }
-        if !down && was_down {
-            ui.data_mut(|d| d.remove_temp::<LoopDragState>(td_id));
-        }
-        ui.data_mut(|d| d.insert_temp(down_id, down));
         if response.secondary_clicked() {
             if let Some(p) = response.interact_pointer_pos() {
                 let mut best: Option<(u8, f32)> = None;
@@ -1386,55 +1647,28 @@ fn draw_trim(
         }
     });
 
-    // Under-wave info row
+    // Under-wave info row (common readout format, all views)
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if let Some(s) = &snapshot {
-            let dur = s.frames.len() as f32 / s.sample_rate;
-            ui.label(
-                egui::RichText::new(format!(
-                    "リージョン: {:.3} 秒 〜 {:.3} 秒（長さ {:.3} 秒）",
-                    rs * dur,
-                    re * dur,
-                    (re - rs).abs() * dur
-                ))
-                .color(TAB),
-            );
-            ui.label(
-                egui::RichText::new(format!("全体 {:.2} 秒 / {:.0} Hz", dur, s.sample_rate)).color(TAB),
-            );
-        }
-    });
+    if let Some(s) = &snapshot {
+        let dur = s.frames.len() as f32 / s.sample_rate;
+        readout_row(
+            ui,
+            &[
+                (
+                    "リージョン",
+                    format!(
+                        "{:.3} 秒 〜 {:.3} 秒（長さ {:.3} 秒）",
+                        rs * dur,
+                        re * dur,
+                        (re - rs).abs() * dur
+                    ),
+                ),
+                ("全体", format!("{:.2} 秒 / {:.0} Hz", dur, s.sample_rate)),
+            ],
+        );
+    }
 }
 
-/// State of an in-progress LOOP handle press, for the long-press
-/// magnification (latest-GarageBand behaviour, added by
-/// request): hold a loop handle still for LONG_PRESS_SECS and the view
-/// switches to a x10 magnified strip around the handle; dragging then
-/// moves the handle at 1/10 sensitivity. Releasing the mouse clears
-/// the state, so the magnification disappears and the normal view
-/// returns — exactly like the original.
-#[derive(Clone, Copy, Default)]
-struct LoopDragState {
-    /// 0 = loop start, 1 = loop end.
-    handle: u8,
-    press_time: f64,
-    press_pos: egui::Pos2,
-    /// Pointer moved beyond the stillness tolerance before the
-    /// long-press fired: this press stays a normal drag.
-    moved: bool,
-    /// Long-press fired: magnification + fine dragging are active.
-    fine: bool,
-    /// Last pointer x (fine mode moves by delta, not absolute x).
-    last_x: f32,
-    /// The grabbed handle's current ratio (fine mode accumulates here
-    /// so clamping cannot wind up an invisible offset).
-    cur: f32,
-}
-
-const LONG_PRESS_SECS: f64 = 0.45;
-const LONG_PRESS_STILL_PX: f32 = 8.0;
-const FINE_MAG: f32 = 10.0;
 
 // ---------------------------------------------------------------------------
 // LOOP view: a separate screen for the loop, as in the v1.5.0-era design.
@@ -1599,7 +1833,15 @@ fn draw_loop(
     ui.horizontal(|ui| {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(120.0, 26.0), egui::Sense::click());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 6.0, PILL);
+        // Pressed state: immediate darkening like the original
+        // UIButton highlighted state (no animation); the toggle
+        // itself still fires on release, every click.
+        let fill = if resp.is_pointer_button_down_on() {
+            egui::Color32::from_rgb(8, 10, 13)
+        } else {
+            PILL
+        };
+        painter.rect_filled(rect, 6.0, fill);
         painter.rect_stroke(
             rect,
             6.0,
@@ -1623,7 +1865,7 @@ fn draw_loop(
                 // points against the zone): if it sticks out, reset it to
                 // the region.
                 let (mut nls, mut nle) = (ls.max(rs), le.min(re));
-                if nle - nls < 0.0005 {
+                if nle - nls < MIN_LOOP_FRAC * (re - rs) {
                     nls = rs;
                     nle = re;
                 }
@@ -1798,10 +2040,21 @@ fn draw_loop(
     let inner = rect.shrink(14.0);
 
     if let Some(s) = &snapshot {
-        // The display window is exactly the region: [rs, re] of the file.
-        let span = (re - rs).max(0.000_001);
-        let x_of = |ratio: f32| inner.left() + (ratio - rs) / span * inner.width();
-        let ratio_at = |x: f32| rs + ((x - inner.left()) / inner.width()).clamp(0.0, 1.0) * span;
+        // The display window is exactly the region: [rs, re] of the
+        // file, zoomed x3 around the grabbed loop edge while a
+        // long-press zoom is active (decoded 2.1.1 behaviour).
+        let ld_id = egui::Id::new("loop-drag-state");
+        let now = ui.ctx().input(|i| i.time);
+        let mut ld: Option<RangeDragState> =
+            if loop_on { ui.data_mut(|d| d.get_temp(ld_id)) } else { None };
+        if ld.map(|st| st.releasing && now - st.release_time >= ZOOM_ANIM_SECS).unwrap_or(false) {
+            ui.data_mut(|d| d.remove_temp::<RangeDragState>(ld_id));
+            ld = None;
+        }
+        let base = (rs, re.max(rs + 0.000_001));
+        let view = range_view(ld.as_ref(), base, now);
+        let span = view.1 - view.0;
+        let x_of = |ratio: f32| inner.left() + (ratio - view.0) / span * inner.width();
 
         if loop_on {
             painter.rect_filled(
@@ -1812,13 +2065,36 @@ fn draw_loop(
                 0.0,
                 egui::Color32::from_rgba_unmultiplied(255, 214, 10, 26),
             );
+            // Shade outside the loop range, as the original does
+            // (frontShading / rearShading).
+            for (a, b) in [
+                (inner.left(), x_of(ls).clamp(inner.left(), inner.right())),
+                (x_of(le).clamp(inner.left(), inner.right()), inner.right()),
+            ] {
+                if b > a {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(a, inner.top()),
+                            egui::pos2(b, inner.bottom()),
+                        ),
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                    );
+                }
+            }
         }
         // Yellow waveform of the region range only
-        let peaks = peaks_for_range(s, rs, re, inner.width() as usize);
+        let pv0 = view.0.max(rs);
+        let pv1 = view.1.min(re);
+        let pw = (((pv1 - pv0) / span * inner.width()).round() as usize).max(1);
+        let peaks = peaks_for_range(s, pv0, pv1, pw);
         let mid = inner.center().y;
         let amp = inner.height() * 0.46;
         for (i, (mn, mx)) in peaks.iter().enumerate() {
-            let x = inner.left() + i as f32 + 0.5;
+            let x = x_of(pv0) + i as f32 + 0.5;
+            if x < inner.left() || x > inner.right() {
+                continue;
+            }
             painter.line_segment(
                 [egui::pos2(x, mid - mx * amp), egui::pos2(x, mid - mn * amp)],
                 egui::Stroke::new(1.0_f32, WAVE_YELLOW),
@@ -1832,7 +2108,7 @@ fn draw_loop(
         // voice's position is inside the displayed region — during
         // loop playback it sweeps the loop range repeatedly, so the
         // cycling position is visible at a glance.
-        if ph >= rs && ph <= re {
+        if ph >= view.0 && ph <= view.1 {
             let px = x_of(ph).clamp(inner.left(), inner.right());
             let col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200);
             painter.line_segment(
@@ -1858,28 +2134,25 @@ fn draw_loop(
         );
 
         if loop_on {
-            // Long-press state from the previous frame (the interaction
-            // step below updates it for the next frame).
-            let ld_id = egui::Id::new("loop-drag-state");
-            let ld: Option<LoopDragState> = ui.data_mut(|d| d.get_temp(ld_id));
-            let fine_handle: Option<u8> = ld.filter(|st| st.fine).map(|st| st.handle);
+            let active_handle: Option<u8> =
+                ld.filter(|st| !st.releasing).map(|st| st.handle);
 
             // Loop handles: yellow circles at the bottom edge. The
-            // handle being fine-adjusted grows and gets an amber ring.
-            // Centres sit on the edge (fine: 2 px higher), so neither
-            // circle crosses the panel rect and gets clipped at the
-            // bottom (the old +2 offset clipped the normal handle by
-            // 1 px; the grown fine handle would have lost 5 px).
-            let handle = |painter: &egui::Painter, x: f32, glyph: &str, fine: bool| {
-                let c = egui::pos2(x, if fine { inner.bottom() - 2.0 } else { inner.bottom() });
-                let r = if fine { 16.0 } else { 13.0 };
+            // grabbed handle grows and gets an amber ring (the
+            // original swaps to an active handle image while
+            // dragging). Centres sit on the edge (active: 2 px
+            // higher), so neither circle crosses the panel rect and
+            // gets clipped at the bottom.
+            let handle = |painter: &egui::Painter, x: f32, glyph: &str, active: bool| {
+                let c = egui::pos2(x, if active { inner.bottom() - 2.0 } else { inner.bottom() });
+                let r = if active { 16.0 } else { 13.0 };
                 painter.circle_filled(c, r, WAVE_YELLOW);
                 painter.circle_stroke(
                     c,
                     r,
                     egui::Stroke::new(
-                        if fine { 2.5 } else { 1.5_f32 },
-                        if fine { AMBER } else { egui::Color32::BLACK },
+                        if active { 2.5 } else { 1.5_f32 },
+                        if active { AMBER } else { egui::Color32::BLACK },
                     ),
                 );
                 painter.text(
@@ -1890,142 +2163,35 @@ fn draw_loop(
                     egui::Color32::from_rgb(10, 10, 10),
                 );
             };
-            handle(&painter, x_of(ls), "↻", fine_handle == Some(0));
-            handle(&painter, x_of(le), "↺", fine_handle == Some(1));
+            handle(&painter, x_of(ls), "↻", active_handle == Some(0));
+            handle(&painter, x_of(le), "↺", active_handle == Some(1));
 
-            // Magnified strip (only while a long-press is held): a x10
-            // view of the waveform around the grabbed handle, drawn as
-            // an overlay at the top of the panel, with the handle
-            // position marked at its centre line. It is drawn purely
-            // from `ld`, so releasing the mouse (which clears `ld`)
-            // makes it disappear and the normal view returns.
-            if let Some(st) = ld.filter(|st| st.fine) {
-                let h_ratio = if st.handle == 0 { ls } else { le };
-                let win = span / FINE_MAG;
-                let w0 = if win < span {
-                    (h_ratio - win * 0.5).clamp(rs.min(re - win), rs.max(re - win))
-                } else {
-                    rs
-                };
-                let w1 = w0 + win;
-                let strip = egui::Rect::from_min_max(
-                    egui::pos2(inner.left() + 6.0, inner.top() + 6.0),
-                    egui::pos2(inner.right() - 6.0, inner.top() + 62.0),
-                );
-                painter.rect_filled(strip, 6.0, INSET);
-                painter.rect_stroke(strip, 6.0, egui::Stroke::new(1.5_f32, AMBER), egui::StrokeKind::Inside);
-                let mpeaks = peaks_for_range(s, w0, w1, strip.width() as usize);
-                let mmid = strip.center().y;
-                let mamp = strip.height() * 0.44;
-                for (i, (mn, mx)) in mpeaks.iter().enumerate() {
-                    let x = strip.left() + i as f32 + 0.5;
-                    painter.line_segment(
-                        [egui::pos2(x, mmid - mx * mamp), egui::pos2(x, mmid - mn * mamp)],
-                        egui::Stroke::new(1.0_f32, WAVE_YELLOW),
-                    );
+            // Press / drag: decoded 2.1.1 range handling (relative
+            // 1:1, band hit-test with right priority, body moves the
+            // whole loop, minimum length 5.4% of the region, clamped
+            // inside the region, long-press x3 zoom).
+            // 0=loop start, 1=loop end, 4=body.
+            if let Some((na, nb)) = range_drag_step(
+                ui,
+                &response,
+                ld_id,
+                egui::Id::new("loop-down"),
+                inner,
+                base,
+                view,
+                ls,
+                le,
+                (rs, re),
+                MIN_LOOP_FRAC * (re - rs),
+                (ls, le),
+            ) {
+                if na != ls {
+                    set_norm(setter, &params.loop_start, na);
                 }
-                let mx = strip.left() + (h_ratio - w0) / win * strip.width();
-                painter.line_segment(
-                    [egui::pos2(mx, strip.top()), egui::pos2(mx, strip.bottom())],
-                    egui::Stroke::new(2.0_f32, AMBER),
-                );
-                painter.text(
-                    egui::pos2(strip.left() + 6.0, strip.top() + 9.0),
-                    egui::Align2::LEFT_CENTER,
-                    "拡大 x10",
-                    egui::FontId::proportional(11.0),
-                    AMBER,
-                );
-            }
-
-            // Press / drag handling with grab-lock, tracked via pointer
-            // down/up transitions (the same approach as the keyboard):
-            // egui's drag events only start after the pointer moves or
-            // a press is already long, which is too late to time a
-            // long-press that must fire while the pointer is still.
-            // 0=loop start, 1=loop end; the grabbed handle keeps the
-            // press even if the pointer crosses the other handle.
-            let down_id = egui::Id::new("loop-down");
-            let was_down: bool = ui.data_mut(|d| d.get_temp(down_id)).unwrap_or(false);
-            let down = response.is_pointer_button_down_on()
-                && ui.ctx().input(|i| i.pointer.primary_down());
-            let now = ui.ctx().input(|i| i.time);
-            let hy = inner.bottom();
-            if down && !was_down {
-                if let Some(p) = response.interact_pointer_pos() {
-                    let candidates: [(u8, f32); 2] = [(0, x_of(ls)), (1, x_of(le))];
-                    let mut best: Option<(u8, f32)> = None;
-                    for (h, hx) in candidates {
-                        let d = ((p.x - hx).powi(2) + (p.y - hy).powi(2)).sqrt();
-                        if d < 26.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
-                            best = Some((h, d));
-                        }
-                    }
-                    if let Some((h, _)) = best {
-                        ui.data_mut(|d| {
-                            d.insert_temp(
-                                ld_id,
-                                LoopDragState {
-                                    handle: h,
-                                    press_time: now,
-                                    press_pos: p,
-                                    moved: false,
-                                    fine: false,
-                                    last_x: p.x,
-                                    cur: if h == 0 { ls } else { le },
-                                },
-                            )
-                        });
-                    }
-                }
-            } else if down {
-                if let (Some(p), Some(mut st)) = (
-                    response.interact_pointer_pos(),
-                    ui.data_mut(|d| d.get_temp::<LoopDragState>(ld_id)),
-                ) {
-                    if !st.fine {
-                        if p.distance(st.press_pos) > LONG_PRESS_STILL_PX {
-                            st.moved = true;
-                        }
-                        if !st.moved && now - st.press_time >= LONG_PRESS_SECS {
-                            // Long-press fired: switch to fine mode from
-                            // the handle's current value.
-                            st.fine = true;
-                            st.last_x = p.x;
-                            st.cur = if st.handle == 0 { ls } else { le };
-                        }
-                    }
-                    if st.fine {
-                        let delta = (p.x - st.last_x) / inner.width() * span / FINE_MAG;
-                        st.last_x = p.x;
-                        st.cur += delta;
-                        match st.handle {
-                            0 => {
-                                st.cur = st.cur.clamp(rs.min(le - 0.0005), rs.max(le - 0.0005));
-                                set_norm(setter, &params.loop_start, st.cur);
-                            }
-                            _ => {
-                                st.cur = st.cur.clamp((ls + 0.0005).min(re), (ls + 0.0005).max(re));
-                                set_norm(setter, &params.loop_end, st.cur);
-                            }
-                        }
-                    } else {
-                        // Normal drag: absolute mapping, as before.
-                        let ratio = ratio_at(p.x);
-                        match st.handle {
-                            0 => set_norm(setter, &params.loop_start, ratio.clamp(rs.min(le - 0.0005), rs.max(le - 0.0005))),
-                            _ => set_norm(setter, &params.loop_end, ratio.clamp((ls + 0.0005).min(re), (ls + 0.0005).max(re))),
-                        }
-                    }
-                    ui.data_mut(|d| d.insert_temp(ld_id, st));
+                if nb != le {
+                    set_norm(setter, &params.loop_end, nb);
                 }
             }
-            if !down && was_down {
-                // Released: the magnification (drawn from this state)
-                // disappears and the normal view returns.
-                ui.data_mut(|d| d.remove_temp::<LoopDragState>(ld_id));
-            }
-            ui.data_mut(|d| d.insert_temp(down_id, down));
             if response.secondary_clicked() {
                 if let Some(p) = response.interact_pointer_pos() {
                     let candidates: [(u8, f32); 2] = [(0, x_of(ls)), (1, x_of(le))];
@@ -2060,34 +2226,28 @@ fn draw_loop(
         );
     }
 
-    // Under-wave info row
+    // Under-wave info row (common readout format, all views)
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if let Some(s) = &snapshot {
-            let dur = s.frames.len() as f32 / s.sample_rate;
-            ui.label(
-                egui::RichText::new(format!(
-                    "リージョン: {:.3} 秒 〜 {:.3} 秒",
-                    rs * dur,
-                    re * dur
-                ))
-                .color(TAB),
-            );
-            if loop_on {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "ループ: {:.3} 〜 {:.3} 秒（長さ {:.3} 秒）",
-                        ls * dur,
-                        le * dur,
-                        (le - ls).abs() * dur
-                    ))
-                    .color(WAVE_YELLOW),
-                );
-            } else {
-                ui.label(egui::RichText::new("ループは OFF です").color(TAB));
-            }
-        }
-    });
+    if let Some(s) = &snapshot {
+        let dur = s.frames.len() as f32 / s.sample_rate;
+        let loop_text = if loop_on {
+            format!(
+                "{:.3} 〜 {:.3} 秒（長さ {:.3} 秒）",
+                ls * dur,
+                le * dur,
+                (le - ls).abs() * dur
+            )
+        } else {
+            "OFF".to_string()
+        };
+        readout_row(
+            ui,
+            &[
+                ("リージョン", format!("{:.3} 秒 〜 {:.3} 秒", rs * dur, re * dur)),
+                ("ループ", loop_text),
+            ],
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2156,32 +2316,66 @@ fn draw_tune(
         }
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new(
-                "範囲は本家と同じ −64〜+63。Fine はセント単位です。",
-            )
-            .color(TAB),
+            egui::RichText::new("範囲は本家と同じ −64〜+63。Fine はセント単位です。")
+                .size(READOUT_SIZE)
+                .color(TAB),
         );
-        ui.label(
-            egui::RichText::new(format!(
-                "現在の実効チューニング: Coarse {:+} st / Fine {:+} cents",
-                params.coarse_tune,
-                params.fine_tune
-            ))
-            .color(TAB),
+        // Common readout format, same as the other views. (The knob
+        // value texts above use the same size and colours.)
+        readout_row(
+            ui,
+            &[
+                ("Coarse", format!("{:+} st", params.coarse_tune.value())),
+                ("Fine", format!("{:+} cents", params.fine_tune.value())),
+            ],
         );
     });
 }
 
 // ---------------------------------------------------------------------------
-// SHAPE view: ADSR graph editor (CbAdsrControl style), amp envelope only.
+// SHAPE view: ADSR graph editor, amp envelope only, matching the
+// decoded CbAdsrControl behaviour (see
+// UIモーション解読_ADSRグラフ_2026-12-19.md):
+// - Four points only: start / attack / decay / release. There is no
+//   sustain point; the sustain level is the decay point's height, and
+//   a fixed-width horizontal segment extends right from it.
+// - Horizontal layout: attack section 0.3, decay section 0.3,
+//   sustain segment 0.1, release section 0.3 (attack x = 0.3*A,
+//   decay x = 0.3 + 0.3*D, sustain end x = 0.7, release x = 0.7 +
+//   0.3*R). The margin on every side is half the thumb width.
+// - Relative dragging: the grab offset is kept, values move by the
+//   pointer travel only (full A/D/R range = 0.3 of the graph width,
+//   full sustain range = the graph height), linear, clamped 0..1,
+//   no inertia, snapping or rounding. Attack is fixed to the top,
+//   release to the bottom, decay moves in both axes (D and S).
+// - A point can be grabbed only inside its thumb rectangle; when
+//   thumbs overlap the frontmost wins: release > decay > attack.
+// - No fill, grid or point labels; 2pt line, immediate tracking
+//   with no animation or drag highlight. The numeric readout under
+//   the graph is a VST-side addition restored by request, in the
+//   readout format common to all views (see readout_row).
 // The FILTER envelope display was removed in v2.1.10 by request:
 // decoding showed it does not affect the sound in the original's
 // default state, so only the amp envelope is shown. The filter
 // parameters themselves stay for project compatibility.
-// x = normalized time, y = level. Points: start / attack / decay / sustain /
-// release. Dragging: attack x -> A; decay x -> D, decay y -> S;
-// sustain y -> S; release x -> R.
+// Right-click numeric entry is a VST-side addition and stays:
+// right-clicking the attack / decay / release thumb edits that
+// parameter, and right-clicking the sustain segment edits Sustain.
 // ---------------------------------------------------------------------------
+
+/// State of an in-progress ADSR point drag. Handle ids follow the
+/// original point order: 1 = attack, 2 = decay, 3 = release (the
+/// start point is fixed and never grabbed).
+#[derive(Clone, Copy, Default)]
+struct AdsrDragState {
+    handle: u8,
+    press_pos: egui::Pos2,
+    start_a: f32,
+    start_d: f32,
+    start_s: f32,
+    start_r: f32,
+}
+
 fn draw_shape(
     ui: &mut egui::Ui,
     params: &SamplerParams,
@@ -2195,157 +2389,158 @@ fn draw_shape(
         &params.amp_release,
     );
     let (a, d, s, r) = (pa.value(), pd.value(), ps.value(), pr.value());
-    let ids: [&'static str; 4] = ["amp_attack", "amp_decay", "amp_sustain", "amp_release"];
 
-    // Height 292 since v2.1.10 (the AMP/FILTER toggle row is gone);
-    // reduced from 300 to 260 in v2.1.1 so the whole SHAPE view
-    // fits inside the fixed VIEW_AREA_HEIGHT (see draw_loop).
+    // Thumb radius; the grab area is the thumb rectangle (2r x 2r)
+    // and the graph margin is half the thumb width, as decoded. The
+    // thumb image's real size is inside the original's asset catalog
+    // and could not be read, so the current drawn size is kept.
+    const THUMB_R: f32 = 9.0;
+
+    // Height 292 since v2.1.10 (the AMP/FILTER toggle row is gone).
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width().max(400.0), 292.0), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 10.0, PANEL);
     painter.rect_stroke(rect, 10.0, egui::Stroke::new(2.0_f32, BORDER), egui::StrokeKind::Inside);
-    let inner = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 46.0, rect.top() + 30.0),
-        egui::pos2(rect.right() - 30.0, rect.bottom() - 44.0),
-    );
-    // grid
-    for i in 0..=4 {
-        let x = inner.left() + inner.width() * i as f32 / 4.0;
-        painter.line_segment(
-            [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-        );
-        let y = inner.top() + inner.height() * i as f32 / 4.0;
-        painter.line_segment(
-            [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-        );
-    }
-    // Point x fractions (normalized-time layout):
-    // start 0.02, attack = .03 + A*.27, decay = attack + .02 + D*.25,
-    // sustain end 0.70, release end = .72 + R*.25
-    let ax = 0.03 + a * 0.27;
-    let dx = ax + 0.02 + d * 0.25;
-    let sx = 0.70f32;
-    let rx = 0.72 + r * 0.25;
+    let inner = rect.shrink(THUMB_R);
     let px = |f: f32| inner.left() + f * inner.width();
     let py = |lv: f32| inner.bottom() - lv.clamp(0.0, 1.0) * inner.height();
-    let pts: [egui::Pos2; 5] = [
-        egui::pos2(px(0.02), py(0.0)),
-        egui::pos2(px(ax), py(1.0)),
-        egui::pos2(px(dx), py(s)),
-        egui::pos2(px(sx), py(s)),
-        egui::pos2(px(rx), py(0.0)),
+    // start / attack / decay / release, plus the sustain segment's
+    // right end (not a point).
+    let pts: [egui::Pos2; 4] = [
+        egui::pos2(px(0.0), py(0.0)),
+        egui::pos2(px(0.3 * a), py(1.0)),
+        egui::pos2(px(0.3 + 0.3 * d), py(s)),
+        egui::pos2(px(0.7 + 0.3 * r), py(0.0)),
     ];
-    // filled area under the curve
-    let mut area: Vec<egui::Pos2> = vec![egui::pos2(inner.left(), inner.bottom())];
-    area.push(egui::pos2(inner.left(), pts[0].y));
-    area.extend_from_slice(&pts);
-    area.push(egui::pos2(pts[4].x, inner.bottom()));
-    painter.add(egui::Shape::convex_polygon(
-        area,
-        egui::Color32::from_rgba_unmultiplied(124, 196, 255, 26),
-        egui::Stroke::NONE,
-    ));
-    // curve
-    painter.line_segment([egui::pos2(inner.left(), pts[0].y), pts[0]], egui::Stroke::new(2.5_f32, ENV_COL));
-    for i in 0..4 {
-        painter.line_segment([pts[i], pts[i + 1]], egui::Stroke::new(2.5_f32, ENV_COL));
-    }
-    painter.line_segment(
-        [pts[4], egui::pos2(inner.right(), pts[4].y)],
-        egui::Stroke::new(2.5_f32, ENV_COL),
-    );
-    // points + labels: attack/decay/sustain are filled light-blue dots;
-    // start and release are hollow rings, like the real DETAILS graph.
-    let names = ["start", "attack", "decay", "sustain", "release"];
+    let sustain_end = egui::pos2(px(0.7), py(s));
+    // Curve: start -> attack -> decay -> sustain end -> release.
+    let line = egui::Stroke::new(2.0_f32, ENV_COL);
+    painter.line_segment([pts[0], pts[1]], line);
+    painter.line_segment([pts[1], pts[2]], line);
+    painter.line_segment([pts[2], sustain_end], line);
+    painter.line_segment([sustain_end, pts[3]], line);
+    // Points: start and release are hollow rings (the original's
+    // thumb_round_centeronly), attack and decay filled dots
+    // (thumb_round). No highlight while dragging, as decoded.
     for (i, pt) in pts.iter().enumerate() {
-        if i == 0 || i == 4 {
-            painter.circle_filled(*pt, 9.0, PANEL);
-            painter.circle_stroke(*pt, 8.0, egui::Stroke::new(2.0_f32, ENV_COL));
+        if i == 0 || i == 3 {
+            painter.circle_filled(*pt, THUMB_R, PANEL);
+            painter.circle_stroke(*pt, THUMB_R - 1.0, egui::Stroke::new(2.0_f32, ENV_COL));
         } else {
-            painter.circle_filled(*pt, 9.0, ENV_COL);
-            painter.circle_stroke(*pt, 9.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 14, 18)));
+            painter.circle_filled(*pt, THUMB_R, ENV_COL);
+            painter.circle_stroke(*pt, THUMB_R, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 14, 18)));
         }
-        painter.text(
-            egui::pos2(pt.x, inner.bottom() + 18.0),
-            egui::Align2::CENTER_CENTER,
-            names[i],
-            egui::FontId::proportional(12.0),
-            TAB,
-        );
     }
-    painter.text(
-        egui::pos2(rect.left() + 10.0, rect.top() + 10.0),
-        egui::Align2::LEFT_CENTER,
-        "AMP ENVELOPE",
-        egui::FontId::proportional(13.0),
-        ENV_COL,
-    );
 
-    // Dragging with grab-lock: 1=attack, 2=decay, 3=sustain, 4=release
+    // Relative dragging, grab-locked at press time. Only the thumb
+    // rectangle can be grabbed; overlaps resolve frontmost-first
+    // (release > decay > attack), as decoded.
     let drag_id = egui::Id::new("adsr-drag");
-    if response.drag_started() {
+    let down_id = egui::Id::new("adsr-down");
+    let was_down: bool = ui.data_mut(|d| d.get_temp(down_id)).unwrap_or(false);
+    let down = response.is_pointer_button_down_on()
+        && ui.ctx().input(|i| i.pointer.primary_down());
+    if down && !was_down {
         if let Some(p) = response.interact_pointer_pos() {
-            let mut best: Option<(u8, f32)> = None;
-            for (i, pt) in pts.iter().enumerate().skip(1) {
-                let dd = p.distance(*pt);
-                if dd < 24.0 && best.map(|(_, bd)| dd < bd).unwrap_or(true) {
-                    best = Some((i as u8, dd));
+            for h in [3u8, 2, 1] {
+                let pt = pts[h as usize];
+                if (p.x - pt.x).abs() <= THUMB_R && (p.y - pt.y).abs() <= THUMB_R {
+                    let st = AdsrDragState {
+                        handle: h,
+                        press_pos: p,
+                        start_a: a,
+                        start_d: d,
+                        start_s: s,
+                        start_r: r,
+                    };
+                    ui.data_mut(|data| data.insert_temp(drag_id, st));
+                    break;
                 }
             }
-            if let Some((h, _)) = best {
-                ui.data_mut(|d| d.insert_temp(drag_id, h));
-            }
         }
-    }
-    if response.dragged() {
-        if let (Some(p), Some(h)) = (
+    } else if down {
+        if let (Some(p), Some(st)) = (
             response.interact_pointer_pos(),
-            ui.data_mut(|d| d.get_temp::<u8>(drag_id)),
+            ui.data_mut(|d| d.get_temp::<AdsrDragState>(drag_id)),
         ) {
-            let fx = ((p.x - inner.left()) / inner.width()).clamp(0.0, 1.0);
-            let level = (1.0 - (p.y - inner.top()) / inner.height()).clamp(0.0, 1.0);
-            match h {
-                1 => set_val(setter, pa, ((fx - 0.03) / 0.27).clamp(0.0, 1.0)),
+            // Full A/D/R range is 0.3 of the graph width; full
+            // sustain range is the graph height. Clamped 0..1 with
+            // no rounding; the start values stay the reference, so
+            // returning the pointer into range resumes tracking.
+            let dx = (p.x - st.press_pos.x) / (0.3 * inner.width());
+            let dy = (st.press_pos.y - p.y) / inner.height();
+            match st.handle {
+                1 => set_val(setter, pa, (st.start_a + dx).clamp(0.0, 1.0)),
                 2 => {
-                    set_val(setter, pd, ((fx - ax - 0.02) / 0.25).clamp(0.0, 1.0));
-                    set_val(setter, ps, level);
+                    set_val(setter, pd, (st.start_d + dx).clamp(0.0, 1.0));
+                    set_val(setter, ps, (st.start_s + dy).clamp(0.0, 1.0));
                 }
-                3 => set_val(setter, ps, level),
-                _ => set_val(setter, pr, ((fx - 0.72) / 0.25).clamp(0.0, 1.0)),
+                _ => set_val(setter, pr, (st.start_r + dx).clamp(0.0, 1.0)),
             }
         }
     }
-    if response.drag_stopped() {
-        ui.data_mut(|d| d.remove_temp::<u8>(drag_id));
+    if !down && was_down {
+        ui.data_mut(|d| d.remove_temp::<AdsrDragState>(drag_id));
     }
+    ui.data_mut(|d| d.insert_temp(down_id, down));
+
+    // Right-click numeric entry (VST-side addition, kept): the
+    // attack / decay / release thumbs edit their parameter, the
+    // sustain segment edits Sustain. Nearest target within 30px,
+    // with the thumbs checked before the segment so the decay thumb
+    // itself stays Decay.
     if response.secondary_clicked() {
         if let Some(p) = response.interact_pointer_pos() {
-            let mut best: Option<(usize, f32)> = None;
-            for (i, pt) in pts.iter().enumerate().skip(1) {
-                let dd = p.distance(*pt);
+            let thumb_ids: [(usize, &'static str); 3] = [
+                (1, "amp_attack"),
+                (2, "amp_decay"),
+                (3, "amp_release"),
+            ];
+            let mut best: Option<(&'static str, f32)> = None;
+            for (i, id) in thumb_ids {
+                let dd = p.distance(pts[i]);
                 if dd < 30.0 && best.map(|(_, bd)| dd < bd).unwrap_or(true) {
-                    best = Some((i, dd));
+                    best = Some((id, dd));
                 }
             }
-            if let Some((i, _)) = best {
-                *open_edit = Some(ids[i - 1]);
+            // Distance to the sustain segment (decay point to its
+            // right end), only past the decay thumb.
+            if p.x > pts[2].x + THUMB_R {
+                let seg_x = p.x.clamp(pts[2].x, sustain_end.x);
+                let dd = p.distance(egui::pos2(seg_x, sustain_end.y));
+                if dd < 30.0 && best.map(|(_, bd)| dd < bd).unwrap_or(true) {
+                    best = Some(("amp_sustain", dd));
+                }
+            }
+            if let Some((id, _)) = best {
+                *open_edit = Some(id);
             }
         }
     }
 
+    // Numeric readout under the graph (restored by request; the
+    // original has none), in the format common to all views.
+    // Times use the decoded law seconds = 10 * x^4, the sustain
+    // level is x^2. Graph 292 + this row stays inside the fixed
+    // 320 px view area.
+    let fmt_time = |v: f32| -> String {
+        let secs = 10.0 * v * v * v * v;
+        if secs < 1.0 {
+            format!("{:.0} ms", secs * 1000.0)
+        } else {
+            format!("{:.2} 秒", secs)
+        }
+    };
     ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new(format!(
-            "Attack {:.1}% / Decay {:.1}% / Sustain {:.1}% / Release {:.1}%　（右クリックで数値入力）",
-            a * 100.0,
-            d * 100.0,
-            s * 100.0,
-            r * 100.0
-        ))
-        .color(TAB),
+    readout_row(
+        ui,
+        &[
+            ("Attack", fmt_time(a)),
+            ("Decay", fmt_time(d)),
+            ("Sustain", format!("{:.0} %", s * s * 100.0)),
+            ("Release", fmt_time(r)),
+        ],
     );
 }
 
@@ -2416,15 +2611,14 @@ fn draw_keyboard(
         if !rect.contains(pos) {
             return None;
         }
-        // black keys first (upper 62%); hit width matches the drawn width
+        // Black keys first (upper 62%), matching the drawn rectangle.
         if pos.y < rect.top() + rect.height() * 0.62 {
             for wi in 0..white_count {
                 let semi_in_oct = white_semi[wi % 7];
                 if [0, 2, 5, 7, 9].contains(&semi_in_oct) {
                     let bx = rect.left() + (wi as f32 + 1.0) * wk_w;
                     if (pos.x - bx).abs() < wk_w * 0.30 {
-                        let oct = (wi / 7) as i32;
-                        let n = base + oct * 12 + semi_in_oct + 1;
+                        let n = base + (wi / 7) as i32 * 12 + semi_in_oct + 1;
                         if (0..=127).contains(&n) {
                             return Some(n as u8);
                         }
@@ -2501,24 +2695,26 @@ fn draw_keyboard(
     }
     // Interaction: track the pressed preview note in temp data. Plain clicks
     // (press+release without dragging) must also play, so watch pointer
-    // down/up transitions instead of egui drag events.
+    // down/up transitions instead of egui drag events. Sliding across keys
+    // while pressed switches the note, fixed velocity 0.9.
     let down_id = egui::Id::new("kb-down");
     let cur: Option<u8> = ui.data_mut(|d| d.get_temp::<u8>(press_id));
     let was_down: bool = ui.data_mut(|d| d.get_temp::<bool>(down_id)).unwrap_or(false);
     let down = response.is_pointer_button_down_on();
-    if down && !was_down {
+    if down {
         if let Some(p) = response.interact_pointer_pos() {
             if let Some(n) = note_at(p) {
-                preview_queue.lock().unwrap_or_else(|e| e.into_inner()).push((n, 0.9, true));
-                ui.data_mut(|d| d.insert_temp(press_id, n));
-            }
-        }
-    } else if down && was_down {
-        if let (Some(p), Some(old)) = (response.interact_pointer_pos(), cur) {
-            if let Some(n) = note_at(p) {
-                if n != old {
-                    preview_queue.lock().unwrap_or_else(|e| e.into_inner()).push((old, 0.0, false));
-                    preview_queue.lock().unwrap_or_else(|e| e.into_inner()).push((n, 0.9, true));
+                if cur != Some(n) {
+                    if let Some(old) = cur {
+                        preview_queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((old, 0.0, false));
+                    }
+                    preview_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((n, 0.9, true));
                     ui.data_mut(|d| d.insert_temp(press_id, n));
                 }
             }
