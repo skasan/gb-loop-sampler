@@ -1,6 +1,6 @@
 [package]
 name = "gb-loop-sampler"
-version = "2.3.0"
+version = "2.3.1"
 edition = "2021"
 description = "Sampler rebuilt strictly on the decoded GarageBand 2.1.1 EasySampler spec: TRIM/LOOP/TUNE/SHAPE views, ADSR envelopes with the measured 2.1.1 conversion law (seconds = 10 * x^4, sustain = x^2), v1.5.0 loop processing (user-adjustable crossfade, 5 ms default), polyphonic note-off-gated voices"
 license = "MIT"

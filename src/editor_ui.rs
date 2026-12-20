@@ -1089,7 +1089,7 @@ fn draw_browser(
 // animation (sensitivity 1/3 while zoomed), animating back on release.
 // The band width / too-small threshold live in an asset dictionary in
 // the original and could not be read; 28 px / 16 px are chosen here
-// (band a little wider than the 26 px handle circles).
+// (the band is drawn as a strip so look and hit area match).
 // ---------------------------------------------------------------------------
 const MIN_REGION_LEN: f32 = 0.025;
 const MIN_LOOP_FRAC: f32 = 0.054;
@@ -1097,7 +1097,7 @@ const LONG_PRESS_SECS: f64 = 0.5;
 const LONG_PRESS_STILL_PX: f32 = 8.0;
 const ZOOM_MAG: f32 = 3.0;
 const ZOOM_ANIM_SECS: f64 = 0.75;
-const HANDLE_BAND_PX: f32 = 28.0;
+const HANDLE_BAND_PX: f32 = 20.0;
 const HANDLE_MIN_PX: f32 = 16.0;
 
 /// State of an in-progress TRIM/LOOP range press. Handle ids follow the
@@ -1146,6 +1146,68 @@ fn pick_range_handle(p: egui::Pos2, inner: egui::Rect, xa: f32, xb: f32) -> Opti
         Some(0)
     } else {
         Some(4)
+    }
+}
+
+
+/// Draw the range frame handles the original way: no circle glyphs,
+/// the left/right edges of the frame themselves are the handles.
+/// The grabbable bands (HANDLE_BAND_PX inside each edge, matching
+/// pick_range_handle) are shown as translucent strips with a solid
+/// edge line and grip ticks; the grabbed band switches to the
+/// active (amber, brighter) look, like the original's active
+/// handle image swap.
+fn draw_range_handles(
+    painter: &egui::Painter,
+    inner: egui::Rect,
+    xa: f32,
+    xb: f32,
+    col: egui::Color32,
+    active: Option<u8>,
+) {
+    let xa = xa.clamp(inner.left(), inner.right());
+    let xb = xb.clamp(inner.left(), inner.right());
+    if xb <= xa {
+        return;
+    }
+    // Frame outline.
+    painter.rect_stroke(
+        egui::Rect::from_min_max(egui::pos2(xa, inner.top()), egui::pos2(xb, inner.bottom())),
+        0.0,
+        egui::Stroke::new(1.5_f32, col),
+        egui::StrokeKind::Inside,
+    );
+    let band = HANDLE_BAND_PX.min((xb - xa) / 2.0);
+    for (id, bx0, bx1, edge_x) in [
+        (0u8, xa, xa + band, xa),
+        (1u8, xb - band, xb, xb),
+    ] {
+        let is_active = active == Some(id);
+        let fill = if is_active {
+            egui::Color32::from_rgba_unmultiplied(255, 159, 10, 110)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55)
+        };
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(bx0, inner.top()), egui::pos2(bx1, inner.bottom())),
+            0.0,
+            fill,
+        );
+        // Solid edge line.
+        painter.line_segment(
+            [egui::pos2(edge_x, inner.top()), egui::pos2(edge_x, inner.bottom())],
+            egui::Stroke::new(if is_active { 3.5_f32 } else { 2.5_f32 }, if is_active { AMBER } else { col }),
+        );
+        // Grip ticks in the middle of the band.
+        let cx = (bx0 + bx1) / 2.0;
+        let cy = inner.center().y;
+        let tick_col = if is_active { AMBER } else { col };
+        for dx in [-4.0_f32, 0.0, 4.0] {
+            painter.line_segment(
+                [egui::pos2(cx + dx, cy - 14.0), egui::pos2(cx + dx, cy + 14.0)],
+                egui::Stroke::new(2.0_f32, tick_col),
+            );
+        }
     }
 }
 
@@ -1491,34 +1553,11 @@ fn draw_trim(
             ));
         }
 
-        // Handles: region = blue circles at the bottom edge. The centre
-        // sits exactly ON the edge (not +2): with the old +2 offset the
-        // circle (radius 13) reached 1 px past the panel rect and its
-        // bottom was clipped by the painter's clip rect.
+        // Handles: original style — the frame edges are the handles,
+        // grabbable bands shown as strips (no circle glyphs).
         let active_handle: Option<u8> =
             td.filter(|st| !st.releasing).map(|st| st.handle);
-        let handle = |painter: &egui::Painter, x: f32, col: egui::Color32, glyph: &str, fine: bool| {
-            let c = egui::pos2(x, if fine { inner.bottom() - 2.0 } else { inner.bottom() });
-            let r = if fine { 16.0 } else { 13.0 };
-            painter.circle_filled(c, r, col);
-            painter.circle_stroke(
-                c,
-                r,
-                egui::Stroke::new(
-                    if fine { 2.5 } else { 1.5_f32 },
-                    if fine { AMBER } else { egui::Color32::BLACK },
-                ),
-            );
-            painter.text(
-                c,
-                egui::Align2::CENTER_CENTER,
-                glyph,
-                egui::FontId::proportional(14.0),
-                egui::Color32::from_rgb(10, 10, 10),
-            );
-        };
-        handle(&painter, x_of(rs), WAVE_BLUE, ">", active_handle == Some(0));
-        handle(&painter, x_of(re), WAVE_BLUE, "<", active_handle == Some(1));
+        draw_range_handles(&painter, inner, x_of(rs), x_of(re), WAVE_BLUE, active_handle);
         painter.text(
             egui::pos2(inner.left() + 4.0, inner.top() + 10.0),
             egui::Align2::LEFT_CENTER,
@@ -2137,34 +2176,10 @@ fn draw_loop(
             let active_handle: Option<u8> =
                 ld.filter(|st| !st.releasing).map(|st| st.handle);
 
-            // Loop handles: yellow circles at the bottom edge. The
-            // grabbed handle grows and gets an amber ring (the
-            // original swaps to an active handle image while
-            // dragging). Centres sit on the edge (active: 2 px
-            // higher), so neither circle crosses the panel rect and
-            // gets clipped at the bottom.
-            let handle = |painter: &egui::Painter, x: f32, glyph: &str, active: bool| {
-                let c = egui::pos2(x, if active { inner.bottom() - 2.0 } else { inner.bottom() });
-                let r = if active { 16.0 } else { 13.0 };
-                painter.circle_filled(c, r, WAVE_YELLOW);
-                painter.circle_stroke(
-                    c,
-                    r,
-                    egui::Stroke::new(
-                        if active { 2.5 } else { 1.5_f32 },
-                        if active { AMBER } else { egui::Color32::BLACK },
-                    ),
-                );
-                painter.text(
-                    c,
-                    egui::Align2::CENTER_CENTER,
-                    glyph,
-                    egui::FontId::proportional(14.0),
-                    egui::Color32::from_rgb(10, 10, 10),
-                );
-            };
-            handle(&painter, x_of(ls), "↻", active_handle == Some(0));
-            handle(&painter, x_of(le), "↺", active_handle == Some(1));
+            // Loop handles: original style — frame edges with
+            // grabbable band strips; grabbed band turns amber
+            // (the original swaps to an active handle image).
+            draw_range_handles(&painter, inner, x_of(ls), x_of(le), WAVE_YELLOW, active_handle);
 
             // Press / drag: decoded 2.1.1 range handling (relative
             // 1:1, band hit-test with right priority, body moves the

@@ -1,4 +1,4 @@
-// GB Loop Sampler v2.3.0
+// GB Loop Sampler v2.3.1
 // A sampler rebuilt strictly on the decoded GarageBand 2.1.1 (iOS 9 era)
 // EasySampler specification:
 //  - Edit views: TRIM (region only) / LOOP (loop range, separate screen) /
